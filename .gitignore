@@ -1,0 +1,15 @@
+# 忽略日志文件
+logs/
+
+# 忽略训练模型
+models/
+
+# 忽略训练数据
+FedIT*/
+FloRA*/
+hf_cache/
+ZeroPad*/
+data_wiz/
+
+#忽略模型下载文件
+load.py
