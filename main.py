@@ -121,6 +121,7 @@ def fl_finetune(
             trust_remote_code=True
             # token=token # 离线环境下建议去掉 token 参数，或仅在需要时传入
         )
+        
 
     tokenizer.pad_token_id = 0
     tokenizer.padding_side = "left" # LLM 生成式任务通常左填充
@@ -136,10 +137,13 @@ def fl_finetune(
 
     def generate_and_tokenize_prompt(data_point):
         # 根据不同的数据集路径格式，生成对应的 prompt 字符串
+        # Dolly 格式：{"instruction": ..., "context": ..., "response": ...}
         if data_path == './data/10':
             full_prompt = prompter.generate_prompt(data_point["instruction"], data_point["context"], data_point["response"])
+        # WizardLM 和 Mixtral 格式：{"instruction": ..., "input": ..., "output": ...}，但 input 可能是空的
         elif data_path == './data_wiz/10' or data_path == './data_mix/20':
             full_prompt = prompter.generate_prompt(data_point["instruction"], None, data_point["output"])
+        # 其他格式：{"instruction": ..., "input": ..., "output": ...}，input 不为空
         else:
             full_prompt = prompter.generate_prompt(data_point["instruction"], data_point["input"], data_point["output"])
 
@@ -156,6 +160,7 @@ def fl_finetune(
     if full == False:
         if stacking == False:
             if zero_padding:
+                # config_ori: 全局 LoRA 配置对象 lora_alpha: 缩放系数 target_modules: 需要注入 LoRA 的层 local_ranks: 每个客户端的 Rank 分配列表
                 config_ori = LoraConfig(base_model_name_or_path=global_model, r=max(local_ranks), lora_alpha=lora_alpha * max(local_ranks), target_modules=lora_target_modules, lora_dropout=lora_dropout, bias="none", task_type="CAUSAL_LM")
             else:
                 config = LoraConfig(base_model_name_or_path=global_model, r=lora_r, lora_alpha=lora_alpha, target_modules=lora_target_modules, lora_dropout=lora_dropout, bias="none", task_type="CAUSAL_LM")
@@ -177,7 +182,7 @@ def fl_finetune(
     for epoch in tqdm(range(num_communication_rounds)):
 
         print("\nConducting the client selection")
-        # 步骤 1: 客户端选择
+        # 步骤 1: 客户端选择， 默认全选
         selected_clients_set = client_selection(num_clients, client_selection_frac, client_selection_strategy, other_info=epoch)
 
         # 步骤 2: 选中的客户端进行本地训练
@@ -217,6 +222,30 @@ def fl_finetune(
 
         # 步骤 3: 聚合各客户端上传的 LoRA 权重 (FedAvg)
         print("Collecting the weights of clients and performing aggregation")
+
+        # # 1. 聚合前：记录当前模型权重的和
+        # if full == False:
+        #     # 只针对可训练的 LoRA 参数进行校验，避免基座模型干扰
+        #     # 注意：如果此时模型还没加载 LoRA（初次聚合），这个 sum 会是 0 或报错，需要处理
+        #     try:
+        #         weight_sum_before = sum(p.sum().item() for p in model.parameters() if p.requires_grad)
+        #     except:
+        #         weight_sum_before = 0.0
+
+
+
+        # model: 全局模型对象。在 full=False 时，它是挂载了 LoRA 的基座模型；在 full=True 时是原始 LLM。
+        # selected_clients_set: 本轮通信中被选中参与训练的客户端 ID 集合（例如 [1, 3, 5]）。服务器只会去这些客户端的目录下读取权重。
+        # output_dir: 实验结果的根目录。服务器会去 output_dir/epoch/client_id/ 下搜寻 adapter_model.bin。
+        # epoch: 当前的通信轮次序号。用于定位文件夹路径，确保服务器读取的是“这一轮”刚练出来的模型。
+        # local_dataset_len_dict: 一个字典，记录了每个客户端本地拥有的样本数量
+        # full: 布尔值，控制聚合模式。
+        # True：全参数微调模式，聚合的是整个 LLM 的 state_dict（几十GB，通常在 A800 上跑）。
+        # False：PEFT 模式，仅聚合轻量化的 LoRA 层参数（几十MB）。
+        # lora_r: 全局定义的标准 Rank（秩）。在同构联邦学习中，所有人都用这个 
+        # heter: 是否开启异构模式。如果为 True，说明客户端的 Rank 是不统一的（有的算力强用 $r=16$，有的算力弱用 $r=4$）。
+        # local_ranks: 一个列表，存储了所有客户端预设的 Rank 分配（例如 [64, 32, 16...]）。服务器在聚合时会通过 local_ranks[client_id] 知道该客户端权重的精确形状。
+        # zero_padding: 零填充标志位。如果开启，服务器会将低 Rank 客户端的小矩阵通过补 0 的方式，“强行”拉伸到与全局最大 Rank 一致，以便进行直接累加。
         model = FedAvg(model, selected_clients_set, output_dir, local_dataset_len_dict, epoch, stacking, lora_r, heter, local_ranks, zero_padding, full)
         
         # 步骤 4: 保存本轮聚合后的全局 LoRA 适配器
@@ -233,10 +262,34 @@ def fl_finetune(
             tokenizer.save_pretrained(os.path.join(output_dir, str(epoch)), torch_dtype=torch.float32, device_map=device_map)
             config.save_pretrained(os.path.join(output_dir, str(epoch)), torch_dtype=torch.float32, device_map=device_map)
             print('save model')
+
+        # # 2. 聚合后：再次记录
+        # if full == False:
+        #     try:
+        #         weight_sum_after = sum(p.sum().item() for p in model.parameters() if p.requires_grad)
+        #     except:
+        #         weight_sum_after = -1.0 # 异常标识
+
+        # # 3. 判断逻辑
+        # print(f"DEBUG: 聚合前权重和: {weight_sum_before}")
+        # print(f"DEBUG: 聚合后权重和: {weight_sum_after}")
+
+        # if abs(weight_sum_before - weight_sum_after) < 1e-9:
+        #     print("❌ 警告：聚合前后模型参数完全一致！聚合可能未生效。")
+        #     print("正在退出程序以节省算力...")
+        #     sys.exit() # 退出程序
+        # else:
+        #     print("✅ 校验通过：模型参数已更新。")
         
+
         # 步骤 5: 全局评估模型在测试集上的表现
         acc = global_evaluation(model, tokenizer, prompter, dev_data_path)
         print('Acc of Epoch', str(epoch), 'is:', acc)
+
+        # 4.14 测试准确率是否变化
+        if len(acc_list) > 1 and acc == acc_list[-1] :
+            print("Acc has not changed from the last round, stop training")
+            break
         acc_list.append(acc)
 
         # 如果使用堆叠策略，则在本轮结束前将 LoRA 合并入基座模型
