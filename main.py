@@ -111,16 +111,21 @@ def fl_finetune(
 
     # 2. 加载 Model (自动识别)
     if 'gpt2' in global_model.lower():
-        model = GPT2LMHeadModel.from_pretrained(global_model, torch_dtype=torch.float32, device_map=device_map)
+        model = GPT2LMHeadModel.from_pretrained(global_model,
+            load_in_8bit=False,
+            torch_dtype=torch.float32,
+            device_map=device_map)
     else:
         # 这一段可以通杀 TinyLlama, Llama, Llama2 和 Gemma
         model = AutoModelForCausalLM.from_pretrained(
             global_model,
-            torch_dtype=torch.float16 if torch.cuda.is_available() else torch.float32, # A800 建议用 float16 加速
+            load_in_8bit=False, # 目前不使用 8-bit 量化，以保证聚合时权重的兼容性
+            torch_dtype= torch.float32,
             device_map=device_map,
-            trust_remote_code=True
             # token=token # 离线环境下建议去掉 token 参数，或仅在需要时传入
         )
+        print(f"first ORIGIN DEBUG: 当前模型权重校验和: {sum(p.sum() for p in model.parameters())}")
+
 
     tokenizer.pad_token_id = 0
     tokenizer.padding_side = "left" # LLM 生成式任务通常左填充
@@ -156,12 +161,30 @@ def fl_finetune(
     if full == False:
         if stacking == False:
             if zero_padding:
-                config_ori = LoraConfig(base_model_name_or_path=global_model, r=max(local_ranks), lora_alpha=lora_alpha * max(local_ranks), target_modules=lora_target_modules, lora_dropout=lora_dropout, bias="none", task_type="CAUSAL_LM")
+                config_ori = LoraConfig(base_model_name_or_path=global_model, 
+                                        r=max(local_ranks), 
+                                        lora_alpha=lora_alpha * max(local_ranks), 
+                                        target_modules=lora_target_modules, 
+                                        lora_dropout=lora_dropout, 
+                                        bias="none", 
+                                        task_type="CAUSAL_LM")
             else:
-                config = LoraConfig(base_model_name_or_path=global_model, r=lora_r, lora_alpha=lora_alpha, target_modules=lora_target_modules, lora_dropout=lora_dropout, bias="none", task_type="CAUSAL_LM")
+                config = LoraConfig(base_model_name_or_path=global_model, 
+                                    r=lora_r, 
+                                    lora_alpha=lora_alpha, 
+                                    target_modules=lora_target_modules, 
+                                    lora_dropout=lora_dropout, 
+                                    bias="none", 
+                                    task_type="CAUSAL_LM")
                 model = get_peft_model(model, config) # 将 LoRA 注入模型
         else:
-            config_ori = LoraConfig(base_model_name_or_path=global_model, r=lora_r * num_clients, lora_alpha=lora_alpha * num_clients, target_modules=lora_target_modules, lora_dropout=lora_dropout, bias="none", task_type="CAUSAL_LM")
+            config_ori = LoraConfig(base_model_name_or_path=global_model, 
+                                    r=lora_r * num_clients, 
+                                    lora_alpha=lora_alpha * num_clients, 
+                                    target_modules=lora_target_modules, 
+                                    lora_dropout=lora_dropout, 
+                                    bias="none", 
+                                    task_type="CAUSAL_LM")
 
     if not ddp and torch.cuda.device_count() > 1:
         model.is_parallelizable = True
@@ -169,13 +192,17 @@ def fl_finetune(
 
     print("The process of federated instruction-tuning has started..")
     previously_selected_clients_set = set()
+    last_client_id = None
     local_dataset_len_dict = dict()
     output_dir = os.path.join(output_dir, str(num_clients))
+    
     acc_list = []
+
+    print(f"ORIGIN DEBUG: 当前模型权重校验和: {sum(p.sum() for p in model.parameters())}")
 
     # --- 联邦学习核心循环 (通信轮数) ---
     for epoch in tqdm(range(num_communication_rounds)):
-
+        print(f"ORIGIN {epoch} DEBUG: 当前模型权重校验和: {sum(p.sum() for p in model.parameters())}")
         print("\nConducting the client selection")
         # 步骤 1: 客户端选择
         selected_clients_set = client_selection(num_clients, client_selection_frac, client_selection_strategy, other_info=epoch)
@@ -183,22 +210,61 @@ def fl_finetune(
         # 步骤 2: 选中的客户端进行本地训练
         for client_id in selected_clients_set:
             if full == False:
-                # 针对 AdaLora 或 异构(heter) 情况，为每个客户端定制不同的 Peft 模型配置
                 if Adalora:
-                    config = AdaLoraConfig(r=local_ranks[client_id], lora_alpha=2*local_ranks[client_id], target_modules=lora_target_modules, lora_dropout=lora_dropout, bias="none", task_type="CAUSAL_LM", base_model_name_or_path=global_model)
+                    config = AdaLoraConfig(
+                        r=local_ranks[client_id],
+                        lora_alpha=2*local_ranks[client_id],
+                        target_modules=lora_target_modules,
+                        lora_dropout=lora_dropout,
+                        bias="none",
+                        task_type="CAUSAL_LM",                      
+                        base_model_name_or_path=global_model,
+                    )
                     model_client = copy.deepcopy(model)
                     model_client = get_peft_model(model_client, config)
                 else:
-                    if stacking or heter:
-                        # 异构 Rank 分配逻辑
-                        config = LoraConfig(r=local_ranks[client_id], lora_alpha=2*local_ranks[client_id], target_modules=lora_target_modules, lora_dropout=lora_dropout, bias="none", task_type="CAUSAL_LM", base_model_name_or_path=global_model)
-                        model_client = copy.deepcopy(model)
-                        model_client = get_peft_model(model_client, config)
+                    if stacking:
+                        if heter:
+                            config = LoraConfig(
+                            r=local_ranks[client_id],
+                            lora_alpha=2*local_ranks[client_id],
+                            target_modules=lora_target_modules,
+                            lora_dropout=lora_dropout,
+                            bias="none",
+                            task_type="CAUSAL_LM",
+                            base_model_name_or_path=global_model,
+                            )
+                            model_client = copy.deepcopy(model)
+                            model_client = get_peft_model(model_client, config)
+                        else:
+                            config = LoraConfig(
+                            r=lora_r,
+                            lora_alpha=lora_alpha,
+                            target_modules=lora_target_modules,
+                            lora_dropout=lora_dropout,
+                            bias="none",
+                            task_type="CAUSAL_LM",
+                            base_model_name_or_path=global_model,
+                            )
+                            model_client = copy.deepcopy(model)
+                            model_client = get_peft_model(model_client, config)
                     else:
-                        model_client = model # 同构情况下直接使用全局模型引用
+                        if heter:
+                            config = LoraConfig(
+                            r=local_ranks[client_id],
+                            lora_alpha=2*local_ranks[client_id],
+                            target_modules=lora_target_modules,
+                            lora_dropout=lora_dropout,
+                            bias="none",
+                            task_type="CAUSAL_LM",
+                            base_model_name_or_path=global_model,
+                            )
+                            model_client = copy.deepcopy(model)
+                            model_client = get_peft_model(model_client, config)
+                        else:
+                            model_client = model
             else:
-                # model_client = model
-                model_client = model # 全参数微调下每个客户端都使用全局模型的独立副本，避免直接修改全局模型权重
+                model_client = model
 
             # 实例化客户端对象
             client = GeneralClient(client_id, model_client, data_path, output_dir)
@@ -208,41 +274,122 @@ def fl_finetune(
             client.build_local_trainer(tokenizer, local_micro_batch_size, gradient_accumulation_steps, local_num_epochs, local_learning_rate, group_by_length, ddp)
 
             print("Initiating the local training of Client_{}".format(client_id))
-            client.train() # 执行本地 SGD
+            client.initiate_local_training()
+
+            print("Local training starts ... ")
+            client.train()
 
             # 训练结束，保存本地权重并获取元数据
             print("\nTerminating the local training of Client_{}".format(client_id))
-            model_client, local_dataset_len_dict, previously_selected_clients_set, last_client_id = client.terminate_local_training(epoch, local_dataset_len_dict, previously_selected_clients_set)
+            model_client, local_dataset_len_dict, previously_selected_clients_set, last_client_id = client.terminate_local_training(
+                epoch, local_dataset_len_dict, previously_selected_clients_set)
             del client # 释放内存
 
         # 步骤 3: 聚合各客户端上传的 LoRA 权重 (FedAvg)
         print("Collecting the weights of clients and performing aggregation")
         model = FedAvg(model, selected_clients_set, output_dir, local_dataset_len_dict, epoch, stacking, lora_r, heter, local_ranks, zero_padding, full)
-        
+        print(f"DEBUG1: 当前模型权重校验和: {sum(p.sum() for p in model.parameters())}")
+
         # 步骤 4: 保存本轮聚合后的全局 LoRA 适配器
         if full == False:
             if stacking:
-                config_ori.save_pretrained(os.path.join(output_dir, str(epoch)), torch_dtype=torch.float16, device_map=device_map)
+                config_ori.save_pretrained(os.path.join(output_dir, str(epoch)),
+                                            load_in_8bit=False,
+                                            torch_dtype=torch.float16, 
+                                            device_map=device_map)
+                # 在 model = PeftModel.from_pretrained(...) 之前运行
+                save_path = os.path.join(output_dir, str(epoch))
+                print(f"--- 路径检查: {save_path} ---")
+
+                # 检查是否存在配置文件和权重文件
+                has_config = os.path.exists(os.path.join(save_path, "adapter_config.json"))
+                # PEFT 默认保存为 adapter_model.bin 或 adapter_model.safetensors
+                has_weights_bin = os.path.exists(os.path.join(save_path, "adapter_model.bin"))
+                has_weights_safe = os.path.exists(os.path.join(save_path, "adapter_model.safetensors"))
+
+                print(f"配置文件存在: {has_config}")
+                print(f"权重文件(.bin)存在: {has_weights_bin}")
+                print(f"权重文件(.safetensors)存在: {has_weights_safe}")
+
+                if not (has_weights_bin or has_weights_safe):
+                    print("⚠️ 警告：检测不到权重文件！PeftModel 可能会进入随机初始化模式。")
+
+                # 1. 强行手动读取磁盘上的 bin 文件
+                bin_path = os.path.join(save_path, "adapter_model.bin")
+                disk_weights = torch.load(bin_path, map_location="cpu")
+
+                # 2. 选一个关键层观察它的“指纹”
+                # 请根据你的实际模型结构调整这个 key 名
+                test_key = "base_model.model.model.layers.0.self_attn.q_proj.lora_A.default.weight"
+
+                if test_key in disk_weights:
+                    disk_sum = disk_weights[test_key].sum().item()
+                    disk_shape = disk_weights[test_key].shape
+                    print(f"📂 磁盘文件指纹: {disk_sum} | 形状: {disk_shape}")
+                    
+                    # 3. 获取当前内存中模型对应层的指纹
+                    # 注意：加载前模型可能已经有了随机初始化的权重
+                    model_sum = model.state_dict()[test_key].sum().item()
+                    print(f"🧠 内存模型指纹: {model_sum}")
+                    
+                    if abs(disk_sum - model_sum) < 1e-6:
+                        print("✅ 匹配成功：磁盘权重已进入内存。")
+                    else:
+                        print("❌ 匹配失败：模型运行的是随机权重，没读进去磁盘里的那个！")
+                else:
+                    print(f"❌ 错误：在 .bin 文件里根本找不到 {test_key}，请检查键名！")
+                    # 打印前 5 个键名看看
+                    print(f"文件中的前5个键名: {list(disk_weights.keys())[:5]}")
+
                 model = PeftModel.from_pretrained(model, os.path.join(output_dir, str(epoch)))
+                print(f"DEBUG2: 当前模型权重校验和: {sum(p.sum() for p in model.parameters())}")
             else:
                 torch.save(model.state_dict(), os.path.join(output_dir, str(epoch), "adapter_model.bin"))
-                config.save_pretrained(os.path.join(output_dir, str(epoch)), torch_dtype=torch.float16, device_map=device_map)
+                config.save_pretrained(os.path.join(output_dir, str(epoch)),
+                                       load_in_8bit=False, 
+                                       torch_dtype=torch.float16, 
+                                       device_map=device_map)
         else:
             # 全参数微调下的保存逻辑
             config = AutoConfig.from_pretrained(global_model)
-            tokenizer.save_pretrained(os.path.join(output_dir, str(epoch)), torch_dtype=torch.float32, device_map=device_map)
-            config.save_pretrained(os.path.join(output_dir, str(epoch)), torch_dtype=torch.float32, device_map=device_map)
+            tokenizer.save_pretrained(os.path.join(output_dir, str(epoch)),
+                                      load_in_8bit=False, 
+                                      torch_dtype=torch.float32, 
+                                      device_map=device_map)
+            config.save_pretrained(os.path.join(output_dir, str(epoch)),
+                                   load_in_8bit=False, 
+                                   torch_dtype=torch.float32, 
+                                   device_map=device_map)
             print('save model')
         
         # 步骤 5: 全局评估模型在测试集上的表现
+
+        # 4.20 begin
         acc = global_evaluation(model, tokenizer, prompter, dev_data_path)
         print('Acc of Epoch', str(epoch), 'is:', acc)
         acc_list.append(acc)
 
+        import logging
+
+        # 在调用 merge_and_unload 之前执行
+        logging.basicConfig(level=logging.INFO)
+        logger = logging.getLogger('peft')
+        logger.setLevel(logging.DEBUG)
+        # 诊断代码
+        current_r = model.peft_config['default'].r
+        actual_weight_shape = model.base_model.model.model.layers[0].self_attn.q_proj.lora_A['default'].weight.shape
+        print(f"DEBUG CHECK: 配置中的 r 是 {current_r}, 实际矩阵形状是 {actual_weight_shape}")
+
         # 如果使用堆叠策略，则在本轮结束前将 LoRA 合并入基座模型
         if stacking:
+            print(f"DEBUG final0: 当前模型权重校验和: {sum(p.sum() for p in model.parameters())}")
+            print(f"合并前类型: {type(model)}")
+            # 4.20 end
             model = model.merge_and_unload()
+            print(f"合并后类型: {type(model)}")
+            print(f"DEBUG final: 当前模型权重校验和: {sum(p.sum() for p in model.parameters())}")
             model.save_pretrained(os.path.join(output_dir, str(epoch) + '/final'), torch_dtype=torch.float32, device_map=device_map)
+            print(f"DEBUG final2: 当前模型权重校验和: {sum(p.sum() for p in model.parameters())}")
 
         # 为了节省磁盘，删除除最后一轮外中间轮次的检查点
         if epoch < (num_communication_rounds - 1):

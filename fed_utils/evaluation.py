@@ -28,20 +28,25 @@ def setup_seed(seed):
 setup_seed(1)
 
 def global_evaluation(model, tokenizer, prompter, dev_data_path):
+    # --- 1. 定义 MMLU 的 57 个学科分类列表 ---
     data_class =  ['abstract_algebra', 'anatomy', 'astronomy', 'business_ethics', 'clinical_knowledge', 'college_biology', 'college_chemistry', 'college_computer_science', 'college_mathematics', 'college_medicine', 'college_physics', 'computer_security', 'conceptual_physics', 'econometrics', 'electrical_engineering', 'elementary_mathematics', 'formal_logic', 'global_facts', 'high_school_biology', 'high_school_chemistry', 'high_school_computer_science', 'high_school_european_history', 'high_school_geography', 'high_school_government_and_politics', 'high_school_macroeconomics', 'high_school_mathematics', 'high_school_microeconomics', 'high_school_physics', 'high_school_psychology', 'high_school_statistics', 'high_school_us_history', 'high_school_world_history', 'human_aging', 'human_sexuality', 'international_law', 'jurisprudence', 'logical_fallacies', 'machine_learning', 'management', 'marketing', 'medical_genetics', 'miscellaneous', 'moral_disputes', 'moral_scenarios', 'nutrition', 'philosophy', 'prehistory', 'professional_accounting', 'professional_law', 'professional_medicine', 'professional_psychology', 'public_relations', 'security_studies', 'sociology', 'us_foreign_policy', 'virology', 'world_religions']
+    
+    # 初始化三个字典：分别记录每个学科的正确数、总数和准确率
     right_count_dict = dict.fromkeys(data_class, 0)
     total_count_dict = dict.fromkeys(data_class, 0)
     acc_count_dict = dict.fromkeys(data_class, 0)
+    
+    # 读取验证集/测试集 JSON 文件
     with open(dev_data_path, 'r') as f:
         test_set = json.load(f)
-        # 04.01 测试：
-        # test_set = test_set[:10] # 关键：只测 10 条数据，几秒钟就能跑完评估
+    
     count=0
 
+    # --- 2. 根据模型类型配置推理参数 (GenerationConfig) ---
     if model_type == 'llama':
         sampling = GenerationConfig(
-            do_sample=True,
-            temperature=0.2,
+            do_sample=True,             # 开启采样
+            temperature=0.2,            # 设置较低温度，保证输出相对稳定
             top_p=0.6,
             top_k=30,
             num_beams=1,
@@ -56,30 +61,44 @@ def global_evaluation(model, tokenizer, prompter, dev_data_path):
             _from_model_config = True,
         )
 
-
+    # 打印模型当前参数的校验和，用于 Debug，确认聚合后权重是否正确加载
     print(f"DEBUG: 当前模型权重校验和: {sum(p.sum() for p in model.parameters())}")
-    # 2026.04.01 修改：
+    
+    # 将模型设置为评估模式（关闭 Dropout 等）
     model.eval()
+
+    print(f"TEST1 DEBUG: 当前模型权重校验和: {sum(p.sum() for p in model.parameters())}")
+    
+    # 禁用梯度计算，节省内存和显存
     with torch.no_grad():
+        print(f"TEST2 DEBUG: 当前模型权重校验和: {sum(p.sum() for p in model.parameters())}")
+        # 遍历测试集中的每一个样本
         for data_point in tqdm(test_set):
             count +=1
-            target = data_point["output"]
-            class_test_set = data_point["class"]
+            target = data_point["output"]        # 预期输出答案
+            class_test_set = data_point["class"] # 当前题目所属学科
             
+            # 从原始 output 字符串中解析出选项索引（如 A）和选项内容
+            # 假设格式为 "The answer is: A. Content"
             tgt_ans_idx = target.replace('The answer is: ','').split('. ')[0]
             tgt_ans = target.replace('The answer is: ','').split('. ')[1]
 
+            # 调用 prompter 生成测试用的提示词
+            # 将 "The answer is: " 作为引导语输入给模型
             test_prompt = prompter.generate_prompt(
                 data_point["instruction"],
                 data_point["input"],
                 'The answer is: ',
             )
 
+            # 使用自动混合精度进行推理
             with torch.autocast("cuda"):
+                # 将文本转化为 Token 并移动到 GPU
                 inputs = tokenizer(test_prompt, return_tensors="pt")
                 input =inputs["input_ids"].to('cuda')
+                
                 with torch.no_grad():
-                    #print(tokenizer.eos_token_id, tokenizer.pad_token_id)
+                    # 调用模型生成方法
                     generation_output = model.generate(
                         input_ids=input,
                         generation_config=sampling,
@@ -88,47 +107,57 @@ def global_evaluation(model, tokenizer, prompter, dev_data_path):
                         max_new_tokens=max_new_token,
                         pad_token_id=tokenizer.eos_token_id
                     )
+                
+                # 解码模型输出的序列为字符串
                 generation_output_decoded = tokenizer.decode(generation_output.sequences[0])
-                # print(generation_output_decoded)
+                
+                # 根据模板预设的分隔符截取模型生成的回答部分
                 split = prompter.template["response_split"]
                 ans = generation_output_decoded.split(split)[-1].strip()
+                
+                # 如果开启 verbose，则打印调试信息
                 if verbose:
                     print('-------------------')
                     print(test_prompt)
                     print(tgt_ans)
                     print(tgt_ans_idx)
                     print(ans)
+                
+                # --- 判断逻辑 ---
+                # 检查模型生成的字符串中是否包含正确的选项索引（如 "A."）或者正确的答案文本内容
                 if tgt_ans_idx+'.' in ans or tgt_ans in ans:
-                # if tgt_ans_idx in ans or tgt_ans in ans:
                     right_count_dict[class_test_set] += 1
+                
+                # 累加该学科的总题数
                 total_count_dict[class_test_set] += 1
 
+        # --- 3. 计算最终得分 ---
         mean_acc = 0.
 
+        # 遍历所有学科，计算各学科准确率
         for key in acc_count_dict.keys():
-            # 修改后（增加保护逻辑）：
+            # 增加保护逻辑：如果某个学科没有题目，准确率设为 0，防止除以零报错
             if total_count_dict[key] == 0:
-                tmp = 0.0  # 或者使用 continue 跳过该类别
+                tmp = 0.0
             else:
                 tmp = right_count_dict[key] / total_count_dict[key]
+            
             mean_acc += tmp
             acc_count_dict[key] = tmp
+        
+        # 计算所有学科的算术平均值作为最终平均准确率 (Macro-average)
         mean_acc /= len(acc_count_dict.keys())
+        
         csv_data = [right_count_dict, total_count_dict, acc_count_dict]
 
-        '''with open(os.path.join('/ai4bio-store/junbo.li/data_selection/alpaca-lora/raw_dict_mmlu',data_path.split('/')[-1].replace('.json','') + '.csv'), 'w', newline='') as file:
-            writer = csv.DictWriter(file, fieldnames=right_count_dict.keys())
-            writer.writeheader()
-            for row in csv_data:
-                writer.writerow(row)'''
+        # 打印各学科详细结果和最终总分
         if verbose:
             print(right_count_dict)
-            #print(total_count_dict)
             print('Acc: ', acc_count_dict)
             print()
-            #score = eval_usmle(model, dev_data_path, tokenizer, verbose=False)
             print('========== Accuracy ==========')
             print(mean_acc)
+            
         return mean_acc
 
 #model = LlamaForCausalLM.from_pretrained(

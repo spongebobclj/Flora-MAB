@@ -38,7 +38,7 @@ export PYTHONGC=1
 # 运行主程序
 python -u main.py \
 --global_model './models/TinyLlama-1.1B' \
---data_path "./data_wiz" \
+--data_path "./data/tatsu-lab/alpaca" \
 --output_dir './FloRA-tiny-wiz-homo/' \
 --num_communication_rounds 3 \
 --local_num_epochs 1 \
