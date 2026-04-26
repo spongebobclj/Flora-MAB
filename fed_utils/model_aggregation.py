@@ -13,10 +13,16 @@ def FedAvg(model, selected_clients_set, output_dir, local_dataset_len_dict, epoc
                      dtype=torch.float32),
         p=1, dim=0)
 
+
+    # 计算全局模型的预期总的rank
+    total_client_num = len(local_ranks)
+    global_rank = lora_r * total_client_num
+
     print("Weights:", weights_array)
     for k, client_id in enumerate(selected_clients_set):
         single_output_dir = os.path.join(output_dir, str(epoch), "local_output_{}".format(client_id),
                                          "pytorch_model.bin")
+        # 客户端模型权重加载
         single_weights = torch.load(single_output_dir, map_location = 'cpu')
         #print(single_weights)
         #print("y")
@@ -35,29 +41,29 @@ def FedAvg(model, selected_clients_set, output_dir, local_dataset_len_dict, epoc
             # 矩阵堆叠模式
             if stacking:
                 # zero_padding模式，对齐最大的rank，进行零填充
+                # debug 4.25 修改为拼接后补齐的模式
                 if zero_padding:
+                    print("IS ZERO PADDING")
                     max_lora = max(local_ranks)
                     if k == 0:
                         weighted_single_weights = single_weights
                         for key in weighted_single_weights.keys():
-                            if len(single_weights[key].shape) > 0 and single_weights[key].shape[0] == local_ranks[client_id]:
-                                pad = ZeroPad2d(padding=(0, 0, 0, max_lora-local_ranks[client_id]))
-                                weighted_single_weights[key] = pad(weighted_single_weights[key]) * (weights_array[k])
-                            elif len(single_weights[key].shape) > 1 and single_weights[key].shape[1] == local_ranks[client_id]:
-                                pad = ZeroPad2d(padding=(0, max_lora-local_ranks[client_id], 0, 0))
-                                weighted_single_weights[key] = pad(weighted_single_weights[key]) * (weights_array[k])
+                            # 对第一个客户端进行加权
+                            weighted_single_weights[key] = weighted_single_weights[key] * (weights_array[k])
                     else:
                         for key in single_weights.keys():
                             #print(single_weights[key].shape)
+                            # 判断Lora中的A矩阵
                             if len(single_weights[key].shape) > 0 and single_weights[key].shape[0] == local_ranks[client_id]:
-                                pad = ZeroPad2d(padding=(0, 0, 0, max_lora-local_ranks[client_id]))
-                                single_weights[key] = pad(single_weights[key]) * (weights_array[k])
-                                weighted_single_weights[key] += single_weights[key]
+                                new = [weighted_single_weights[key], single_weights[key] * (weights_array[k])]
+                                weighted_single_weights[key] = torch.cat(new, dim=0)
+                            # 判断Lora中的B矩阵
                             elif len(single_weights[key].shape) > 1 and single_weights[key].shape[1] == local_ranks[client_id]:
-                                pad = ZeroPad2d(padding=(0, max_lora-local_ranks[client_id], 0, 0))
-                                single_weights[key] = pad(single_weights[key]) * (weights_array[k])
-                                #print(single_weights[key][255,32])
-                                weighted_single_weights[key] += single_weights[key]       
+                                new = [weighted_single_weights[key], single_weights[key] * (weights_array[k])]
+                                weighted_single_weights[key] = torch.cat(new, dim=1)
+                            else:
+                                # 非A/B矩阵的权重，直接加权平均
+                                weighted_single_weights[key] += single_weights[key] * (weights_array[k])
                 # 如果不开启zero_padding，做矩阵直接拼接
                 else:
                     if k == 0:
@@ -128,6 +134,31 @@ def FedAvg(model, selected_clients_set, output_dir, local_dataset_len_dict, epoc
                                             for key in
                                             single_weights.keys()}
 
+# ==================== 核心修正代码 ====================
+    # 循环结束后统一补齐
+    if stacking and zero_padding:
+        print(f"Final Padding to Global Target Rank: {global_rank}")
+        for key in weighted_single_weights.keys():
+            # 严格根据名称判断，不要用 or 判断维度
+            if "lora_A" in key:
+                curr_r = weighted_single_weights[key].shape[0]
+                if curr_r < global_rank:
+                    pad_diff = global_rank - curr_r
+                    # A矩阵形状是 (rank, in_dim)，补行（dim=0）
+                    pad_func = ZeroPad2d(padding=(0, 0, 0, pad_diff))
+                    weighted_single_weights[key] = pad_func(weighted_single_weights[key])
+            
+            elif "lora_B" in key:
+                # 注意：B矩阵形状是 (out_dim, rank)
+                # 这里的 [256, 20] 中，256是固定维度，20是当前的rank
+                curr_r = weighted_single_weights[key].shape[1] 
+                if curr_r < global_rank:
+                    pad_diff = global_rank - curr_r
+                    # B矩阵补列（dim=1），padding参数顺序是 (左, 右, 上, 下)
+                    # 我们在右侧补零，即 (0, pad_diff, 0, 0)
+                    pad_func = ZeroPad2d(padding=(0, pad_diff, 0, 0))
+                    weighted_single_weights[key] = pad_func(weighted_single_weights[key])
+    # ======================================================
     if stacking:
         torch.save(weighted_single_weights, os.path.join(output_dir, str(epoch), "adapter_model.bin"))
         return model

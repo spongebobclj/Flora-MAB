@@ -40,7 +40,7 @@ python -u main.py \
 --global_model './models/TinyLlama-1.1B' \
 --data_path "./datasets/tatsu-lab/alpaca" \
 --output_dir './FloRA-tiny-wiz-homo/' \
---num_communication_rounds 3 \
+--num_communication_rounds 10 \
 --local_num_epochs 1 \
 --local_batch_size 128 \
 --local_micro_batch_size 8 \
@@ -51,4 +51,6 @@ python -u main.py \
 --tf32 True \
 --max_seq_len 256 \
 --evaluation_strategy "no" \
---logging_steps 10
+--logging_steps 10 \
+--zero_padding True \
+--lora_dropout 0.1
